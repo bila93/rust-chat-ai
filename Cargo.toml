@@ -5,7 +5,9 @@ edition = "2021"
 
 [dependencies]
 eframe = "0.29.1"
-rfd = "0.15.0"          # Untuk dialog pilih file gambar/video
+rfd = "0.15.0"
 reqwest = { version = "0.12", features = ["blocking", "json"] }
 serde_json = "1.0"
-base64 = "0.22"         # Untuk mengonversi gambar/video ke format API
+base64 = "0.22"
+arboard = "3.4.1"       # Membaca gambar dari clipboard (Ctrl+V)
+image = "0.25.2"        # Mengonversi gambar hasil crop ke PNG
