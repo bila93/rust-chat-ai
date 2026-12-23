@@ -26,7 +26,6 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-/// Menyimpan lampiran baik dari file lokal maupun hasil paste clipboard
 enum Attachment {
     File(PathBuf),
     ClipboardPng { name: String, bytes: Vec<u8> },
@@ -122,7 +121,6 @@ fn get_mime_type(path: &Path) -> &'static str {
     }
 }
 
-/// Mengambil gambar hasil crop/screenshot dari Clipboard Windows
 fn try_get_clipboard_image() -> Option<Attachment> {
     let mut clipboard = Clipboard::new().ok()?;
     let img_data = clipboard.get_image().ok()?;
@@ -143,7 +141,6 @@ fn try_get_clipboard_image() -> Option<Attachment> {
     })
 }
 
-/// Mengirim teks & lampiran ke Google Gemini API (Endpoint & Header Resmi)
 fn send_to_gemini(
     api_key: String,
     prompt: String,
@@ -152,8 +149,12 @@ fn send_to_gemini(
 ) {
     thread::spawn(move || {
         let client = reqwest::blocking::Client::new();
-        let url =
-            "https://googleapis.com";
+        let url = concat!(
+            "https://",
+            "generativelanguage",
+            ".googleapis.com",
+            "/v1beta/models/gemini-3.5-flash-lite:generateContent"
+        );
 
         let mut parts = Vec::new();
 
@@ -207,22 +208,31 @@ fn send_to_gemini(
             .send();
 
         match response {
-            Ok(resp) => match resp.json::<serde_json::Value>() {
-                Ok(json_resp) => {
-                    if let Some(text) =
-                        json_resp["candidates"][0]["content"]["parts"][0]["text"].as_str()
-                    {
-                        let _ = tx.send(Ok(text.to_string()));
-                    } else if let Some(err_msg) = json_resp["error"]["message"].as_str() {
-                        let _ = tx.send(Err(format!("API Error: {}", err_msg)));
-                    } else {
-                        let _ = tx.send(Err(format!("Respons tidak dikenali: {}", json_resp)));
+            Ok(resp) => {
+                let status = resp.status();
+                let raw_text = resp.text().unwrap_or_default();
+
+                match serde_json::from_str::<serde_json::Value>(&raw_text) {
+                    Ok(json_resp) => {
+                        if let Some(text) =
+                            json_resp["candidates"][0]["content"]["parts"][0]["text"].as_str()
+                        {
+                            let _ = tx.send(Ok(text.to_string()));
+                        } else if let Some(err_msg) = json_resp["error"]["message"].as_str() {
+                            let _ = tx.send(Err(format!("API Error ({}): {}", status, err_msg)));
+                        } else {
+                            let _ = tx.send(Err(format!("Respons tidak dikenali: {}", raw_text)));
+                        }
+                    }
+                    Err(e) => {
+                        let preview: String = raw_text.chars().take(150).collect();
+                        let _ = tx.send(Err(format!(
+                            "Gagal baca JSON (HTTP {}): {} | Isi: {}",
+                            status, e, preview
+                        )));
                     }
                 }
-                Err(e) => {
-                    let _ = tx.send(Err(format!("Gagal membaca JSON balasan: {}", e)));
-                }
-            },
+            }
             Err(e) => {
                 let _ = tx.send(Err(format!("Gagal terhubung ke server AI: {}", e)));
             }
@@ -244,7 +254,6 @@ impl eframe::App for ChatApp {
             ctx.request_repaint();
         }
 
-        // Deteksi Ctrl + V untuk Paste Gambar dari Clipboard
         let paste_pressed = ctx.input(|i| {
             i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
                 || (i.modifiers.ctrl && i.key_pressed(egui::Key::V))
@@ -323,101 +332,106 @@ impl eframe::App for ChatApp {
                 });
         }
 
-        // 3. BOTTOM PANEL (Simetris Sejajar Tengah)
-        egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
-            ui.add_space(8.0);
+        // 3. BOTTOM PANEL
+        egui::TopBottomPanel::bottom("bottom_panel")
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
 
-            // Pratinjau lampiran (File atau Gambar Crop)
-            if let Some(ref att) = self.attachment {
-                let name = att.display_name();
-                let mut remove_att = false;
+                if let Some(ref att) = self.attachment {
+                    let name = att.display_name();
+                    let mut remove_att = false;
 
-                ui.horizontal(|ui| {
-                    ui.add_space(4.0);
-                    ui.colored_label(egui::Color32::YELLOW, format!("🖼 Lampiran: {}", name));
-                    if ui.small_button("❌ Hapus").clicked() {
-                        remove_att = true;
-                    }
-                });
-                ui.add_space(4.0);
-
-                if remove_att {
-                    self.attachment = None;
-                }
-            }
-
-            let input_enabled = !self.api_key.is_empty() && !self.is_loading;
-            let bar_height = 40.0; // Tinggi seragam agar simetris
-
-            ui.horizontal_centered(|ui| {
-                // Tombol Upload File (Kiri)
-                let upload_btn = ui
-                    .add_enabled(
-                        input_enabled,
-                        egui::Button::new("📎").min_size(egui::vec2(bar_height, bar_height)),
-                    )
-                    .on_hover_text("Pilih Gambar/Video (Atau tekan Ctrl+V untuk paste crop)");
-
-                if upload_btn.clicked() {
-                    if let Some(file) = rfd::FileDialog::new()
-                        .add_filter(
-                            "Media (Gambar & Video)",
-                            &["png", "jpg", "jpeg", "webp", "gif", "mp4", "mov", "avi", "webm"],
-                        )
-                        .add_filter("Semua File", &["*"])
-                        .pick_file()
-                    {
-                        self.attachment = Some(Attachment::File(file));
-                    }
-                }
-
-                let enter_without_shift =
-                    ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-
-                // Lebar otomatis mengisi ruang antara tombol kiri dan tombol kirim
-                let send_btn_width = 72.0;
-                let spacing = ui.spacing().item_spacing.x * 2.0;
-                let text_box_width = (ui.available_width() - send_btn_width - spacing).max(100.0);
-
-                egui::ScrollArea::vertical()
-                    .max_height(110.0)
-                    .show(ui, |ui| {
-                        let text_edit = egui::TextEdit::multiline(&mut self.chat_input)
-                            .desired_rows(2)
-                            .desired_width(text_box_width)
-                            .hint_text(if !self.api_key.is_empty() {
-                                "Ketik pesan... (Enter kirim, Shift+Enter baris baru, Ctrl+V paste gambar)"
-                            } else {
-                                "Harap isi API Key di Settings terlebih dahulu..."
-                            });
-
-                        let response = ui.add_enabled(input_enabled, text_edit);
-
-                        if response.has_focus() && enter_without_shift {
-                            if self.chat_input.ends_with('\n') {
-                                self.chat_input.pop();
-                            }
-                            if self.chat_input.ends_with('\r') {
-                                self.chat_input.pop();
-                            }
-                            self.trigger_send();
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        ui.colored_label(egui::Color32::YELLOW, format!("🖼 Lampiran: {}", name));
+                        if ui.small_button("❌ Hapus").clicked() {
+                            remove_att = true;
                         }
                     });
+                    ui.add_space(4.0);
 
-                // Tombol Kirim (Kanan)
-                let send_btn = ui.add_enabled(
-                    input_enabled,
-                    egui::Button::new(if self.is_loading { "..." } else { "Kirim" })
-                        .min_size(egui::vec2(send_btn_width, bar_height)),
-                );
-
-                if send_btn.clicked() {
-                    self.trigger_send();
+                    if remove_att {
+                        self.attachment = None;
+                    }
                 }
-            });
 
-            ui.add_space(8.0);
-        });
+                let input_enabled = !self.api_key.is_empty() && !self.is_loading;
+                let bar_height = 42.0;
+
+                ui.horizontal(|ui| {
+                    let upload_btn = ui
+                        .add_enabled(
+                            input_enabled,
+                            egui::Button::new("📎").min_size(egui::vec2(bar_height, bar_height)),
+                        )
+                        .on_hover_text("Pilih Gambar/Video (Atau tekan Ctrl+V untuk paste crop)");
+
+                    if upload_btn.clicked() {
+                        if let Some(file) = rfd::FileDialog::new()
+                            .add_filter(
+                                "Media (Gambar & Video)",
+                                &["png", "jpg", "jpeg", "webp", "gif", "mp4", "mov", "avi", "webm"],
+                            )
+                            .add_filter("Semua File", &["*"])
+                            .pick_file()
+                        {
+                            self.attachment = Some(Attachment::File(file));
+                        }
+                    }
+
+                    let enter_without_shift =
+                        ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+
+                    let send_btn_width = 72.0;
+                    let spacing = ui.spacing().item_spacing.x * 2.0;
+                    let text_box_width = (ui.available_width() - send_btn_width - spacing).max(120.0);
+
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(text_box_width, bar_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(80.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    let text_edit = egui::TextEdit::multiline(&mut self.chat_input)
+                                        .desired_rows(2)
+                                        .desired_width(text_box_width)
+                                        .hint_text(if !self.api_key.is_empty() {
+                                            "Ketik pesan... (Enter kirim, Shift+Enter baris baru, Ctrl+V paste gambar)"
+                                        } else {
+                                            "Harap isi API Key di Settings terlebih dahulu..."
+                                        });
+
+                                    let response = ui.add_enabled(input_enabled, text_edit);
+
+                                    if response.has_focus() && enter_without_shift {
+                                        if self.chat_input.ends_with('\n') {
+                                            self.chat_input.pop();
+                                        }
+                                        if self.chat_input.ends_with('\r') {
+                                            self.chat_input.pop();
+                                        }
+                                        self.trigger_send();
+                                    }
+                                });
+                        },
+                    );
+
+                    let send_btn = ui.add_enabled(
+                        input_enabled,
+                        egui::Button::new(if self.is_loading { "..." } else { "Kirim" })
+                            .min_size(egui::vec2(send_btn_width, bar_height)),
+                    );
+
+                    if send_btn.clicked() {
+                        self.trigger_send();
+                    }
+                });
+
+                ui.add_space(6.0);
+            });
 
         // 4. CENTRAL PANEL
         egui::CentralPanel::default().show(ctx, |ui| {
