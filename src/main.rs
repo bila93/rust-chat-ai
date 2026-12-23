@@ -1,7 +1,12 @@
+#![windows_subsystem = "windows"]
+
+use arboard::Clipboard;
 use base64::{engine::general_purpose, Engine as _};
 use eframe::egui;
+use image::{ImageBuffer, RgbaImage};
 use serde_json::json;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
@@ -10,7 +15,7 @@ const API_KEY_FILE: &str = "api_key.txt";
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([700.0, 560.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([720.0, 560.0]),
         ..Default::default()
     };
 
@@ -21,6 +26,25 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+/// Menyimpan lampiran baik dari file lokal maupun hasil paste clipboard
+enum Attachment {
+    File(PathBuf),
+    ClipboardPng { name: String, bytes: Vec<u8> },
+}
+
+impl Attachment {
+    fn display_name(&self) -> String {
+        match self {
+            Attachment::File(path) => path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("File")
+                .to_string(),
+            Attachment::ClipboardPng { name, .. } => name.clone(),
+        }
+    }
+}
+
 struct ChatApp {
     api_key: String,
     temp_api_key: String,
@@ -28,10 +52,9 @@ struct ChatApp {
     status_message: String,
 
     chat_input: String,
-    attached_file: Option<PathBuf>, // Menyimpan lokasi file gambar/video yang dilampirkan
+    attachment: Option<Attachment>,
     chat_history: Vec<(String, String)>,
 
-    // Saluran komunikasi untuk request AI di background thread
     is_loading: bool,
     tx: Sender<Result<String, String>>,
     rx: Receiver<Result<String, String>>,
@@ -53,10 +76,11 @@ impl Default for ChatApp {
                 "API Key berhasil dimuat dari file lokal.".to_string()
             },
             chat_input: String::new(),
-            attached_file: None,
+            attachment: None,
             chat_history: vec![(
                 "AI".to_string(),
-                "Halo! Ketik pesan atau lampirkan gambar/video menggunakan tombol 📎 di kiri bawah.".to_string(),
+                "Halo! Ketik pesan, lampirkan file (📎), atau tekan Ctrl+V untuk menempel gambar hasil crop."
+                    .to_string(),
             )],
             is_loading: false,
             tx,
@@ -77,7 +101,6 @@ fn save_api_key_to_file(path: &str, key: &str) -> Result<(), std::io::Error> {
     fs::write(path, key.trim())
 }
 
-/// Menentukan tipe MIME berdasarkan ekstensi file
 fn get_mime_type(path: &Path) -> &'static str {
     match path
         .extension()
@@ -99,47 +122,75 @@ fn get_mime_type(path: &Path) -> &'static str {
     }
 }
 
-/// Mengirim teks & lampiran (opsional) ke Google Gemini API
+/// Mengambil gambar hasil crop/screenshot dari Clipboard Windows
+fn try_get_clipboard_image() -> Option<Attachment> {
+    let mut clipboard = Clipboard::new().ok()?;
+    let img_data = clipboard.get_image().ok()?;
+
+    let rgba: RgbaImage = ImageBuffer::from_raw(
+        img_data.width as u32,
+        img_data.height as u32,
+        img_data.bytes.into_owned(),
+    )?;
+
+    let mut png_bytes = Vec::new();
+    rgba.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .ok()?;
+
+    Some(Attachment::ClipboardPng {
+        name: format!("Gambar_Crop_{}x{}.png", img_data.width, img_data.height),
+        bytes: png_bytes,
+    })
+}
+
+/// Mengirim teks & lampiran ke Google Gemini API (Endpoint & Header Resmi)
 fn send_to_gemini(
     api_key: String,
     prompt: String,
-    file_path: Option<PathBuf>,
+    attachment: Option<Attachment>,
     tx: Sender<Result<String, String>>,
 ) {
     thread::spawn(move || {
         let client = reqwest::blocking::Client::new();
-        let url = format!(
-            "https://googleapis.com{}",
-            api_key
-        );
+        let url =
+            "https://googleapis.com";
 
         let mut parts = Vec::new();
 
-        // Jika ada lampiran file, baca dan encode ke Base64
-        if let Some(path) = file_path {
-            match fs::read(&path) {
-                Ok(bytes) => {
+        if let Some(att) = attachment {
+            match att {
+                Attachment::File(path) => match fs::read(&path) {
+                    Ok(bytes) => {
+                        let b64 = general_purpose::STANDARD.encode(&bytes);
+                        let mime = get_mime_type(&path);
+                        parts.push(json!({
+                            "inline_data": {
+                                "mime_type": mime,
+                                "data": b64
+                            }
+                        }));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("Gagal membaca file lampiran: {}", e)));
+                        return;
+                    }
+                },
+                Attachment::ClipboardPng { bytes, .. } => {
                     let b64 = general_purpose::STANDARD.encode(&bytes);
-                    let mime = get_mime_type(&path);
                     parts.push(json!({
                         "inline_data": {
-                            "mime_type": mime,
+                            "mime_type": "image/png",
                             "data": b64
                         }
                     }));
                 }
-                Err(e) => {
-                    let _ = tx.send(Err(format!("Gagal membaca file lampiran: {}", e)));
-                    return;
-                }
             }
         }
 
-        // Tambahkan teks pertanyaan pengguna
         if !prompt.is_empty() {
             parts.push(json!({ "text": prompt }));
         } else {
-            parts.push(json!({ "text": "Jelaskan isi file yang dilampirkan ini." }));
+            parts.push(json!({ "text": "Jelaskan isi gambar/file yang dilampirkan ini." }));
         }
 
         let body = json!({
@@ -148,10 +199,19 @@ fn send_to_gemini(
             }]
         });
 
-        match client.post(&url).json(&body).send() {
+        let response = client
+            .post(url)
+            .header("x-goog-api-key", api_key)
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send();
+
+        match response {
             Ok(resp) => match resp.json::<serde_json::Value>() {
                 Ok(json_resp) => {
-                    if let Some(text) = json_resp["candidates"][0]["content"]["parts"][0]["text"].as_str() {
+                    if let Some(text) =
+                        json_resp["candidates"][0]["content"]["parts"][0]["text"].as_str()
+                    {
                         let _ = tx.send(Ok(text.to_string()));
                     } else if let Some(err_msg) = json_resp["error"]["message"].as_str() {
                         let _ = tx.send(Err(format!("API Error: {}", err_msg)));
@@ -172,7 +232,6 @@ fn send_to_gemini(
 
 impl eframe::App for ChatApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Cek apakah ada balasan dari thread AI
         if let Ok(result) = self.rx.try_recv() {
             self.is_loading = false;
             match result {
@@ -181,12 +240,23 @@ impl eframe::App for ChatApp {
             }
         }
 
-        // Pastikan UI tetap refresh selama loading berlangsung
         if self.is_loading {
             ctx.request_repaint();
         }
 
-        // 1. TOP PANEL (Header & Tombol Settings)
+        // Deteksi Ctrl + V untuk Paste Gambar dari Clipboard
+        let paste_pressed = ctx.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
+                || (i.modifiers.ctrl && i.key_pressed(egui::Key::V))
+        });
+
+        if paste_pressed && !self.is_loading && !self.show_settings {
+            if let Some(img_att) = try_get_clipboard_image() {
+                self.attachment = Some(img_att);
+            }
+        }
+
+        // 1. TOP PANEL
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -253,63 +323,76 @@ impl eframe::App for ChatApp {
                 });
         }
 
-        // 3. BOTTOM PANEL (Tombol Upload Kiri + Chat Box Multiline + Tombol Kirim)
+        // 3. BOTTOM PANEL (Simetris Sejajar Tengah)
         egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
-            ui.add_space(6.0);
+            ui.add_space(8.0);
 
-            // Menampilkan badge nama file jika ada gambar/video yang dilampirkan
-            if let Some(path) = &self.attached_file.clone() {
+            // Pratinjau lampiran (File atau Gambar Crop)
+            if let Some(ref att) = self.attachment {
+                let name = att.display_name();
+                let mut remove_att = false;
+
                 ui.horizontal(|ui| {
-                    let file_name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("File terlampir");
-                    ui.colored_label(egui::Color32::YELLOW, format!("📎 Lampiran: {}", file_name));
-                    if ui.small_button("❌ Batal").clicked() {
-                        self.attached_file = None;
+                    ui.add_space(4.0);
+                    ui.colored_label(egui::Color32::YELLOW, format!("🖼 Lampiran: {}", name));
+                    if ui.small_button("❌ Hapus").clicked() {
+                        remove_att = true;
                     }
                 });
                 ui.add_space(4.0);
+
+                if remove_att {
+                    self.attachment = None;
+                }
             }
 
             let input_enabled = !self.api_key.is_empty() && !self.is_loading;
+            let bar_height = 40.0; // Tinggi seragam agar simetris
 
-            ui.horizontal(|ui| {
-                // TOMBOL UPLOAD DI SEBELAH KIRI CHAT BOX
+            ui.horizontal_centered(|ui| {
+                // Tombol Upload File (Kiri)
                 let upload_btn = ui
-                    .add_enabled(input_enabled, egui::Button::new("📎").min_size(egui::vec2(32.0, 32.0)))
-                    .on_hover_text("Lampirkan Gambar atau Video");
+                    .add_enabled(
+                        input_enabled,
+                        egui::Button::new("📎").min_size(egui::vec2(bar_height, bar_height)),
+                    )
+                    .on_hover_text("Pilih Gambar/Video (Atau tekan Ctrl+V untuk paste crop)");
 
                 if upload_btn.clicked() {
                     if let Some(file) = rfd::FileDialog::new()
-                        .add_filter("Media (Gambar & Video)", &["png", "jpg", "jpeg", "webp", "gif", "mp4", "mov", "avi", "webm"])
+                        .add_filter(
+                            "Media (Gambar & Video)",
+                            &["png", "jpg", "jpeg", "webp", "gif", "mp4", "mov", "avi", "webm"],
+                        )
                         .add_filter("Semua File", &["*"])
                         .pick_file()
                     {
-                        self.attached_file = Some(file);
+                        self.attachment = Some(Attachment::File(file));
                     }
                 }
 
-                // Deteksi tombol Enter vs Shift+Enter sebelum TextEdit menangkap Enter
-                let enter_without_shift = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                let enter_without_shift =
+                    ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
 
-                // CHAT BOX MULTI-BARIS (Otomatis melebar ke atas hingga maksimal 5 baris)
-                let text_box_width = ui.available_width() - 75.0;
+                // Lebar otomatis mengisi ruang antara tombol kiri dan tombol kirim
+                let send_btn_width = 72.0;
+                let spacing = ui.spacing().item_spacing.x * 2.0;
+                let text_box_width = (ui.available_width() - send_btn_width - spacing).max(100.0);
+
                 egui::ScrollArea::vertical()
                     .max_height(110.0)
                     .show(ui, |ui| {
                         let text_edit = egui::TextEdit::multiline(&mut self.chat_input)
-                            .desired_rows(2) // Tinggi awal 2 baris
+                            .desired_rows(2)
                             .desired_width(text_box_width)
                             .hint_text(if !self.api_key.is_empty() {
-                                "Ketik pesan... (Enter untuk kirim, Shift+Enter untuk baris baru)"
+                                "Ketik pesan... (Enter kirim, Shift+Enter baris baru, Ctrl+V paste gambar)"
                             } else {
                                 "Harap isi API Key di Settings terlebih dahulu..."
                             });
 
                         let response = ui.add_enabled(input_enabled, text_edit);
 
-                        // Jika Enter ditekan tanpa Shift saat kotak chat aktif, hapus newline bawaan dan kirim
                         if response.has_focus() && enter_without_shift {
                             if self.chat_input.ends_with('\n') {
                                 self.chat_input.pop();
@@ -321,11 +404,11 @@ impl eframe::App for ChatApp {
                         }
                     });
 
-                // TOMBOL KIRIM DI SEBELAH KANAN
+                // Tombol Kirim (Kanan)
                 let send_btn = ui.add_enabled(
                     input_enabled,
                     egui::Button::new(if self.is_loading { "..." } else { "Kirim" })
-                        .min_size(egui::vec2(65.0, 32.0)),
+                        .min_size(egui::vec2(send_btn_width, bar_height)),
                 );
 
                 if send_btn.clicked() {
@@ -333,10 +416,10 @@ impl eframe::App for ChatApp {
                 }
             });
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
         });
 
-        // 4. CENTRAL PANEL (Riwayat Chat)
+        // 4. CENTRAL PANEL
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false; 2])
@@ -356,7 +439,10 @@ impl eframe::App for ChatApp {
                     }
 
                     if self.is_loading {
-                        ui.colored_label(egui::Color32::GRAY, "AI sedang berpikir / memproses file...");
+                        ui.colored_label(
+                            egui::Color32::GRAY,
+                            "AI sedang berpikir / memproses file...",
+                        );
                     }
                 });
         });
@@ -366,17 +452,16 @@ impl eframe::App for ChatApp {
 impl ChatApp {
     fn trigger_send(&mut self) {
         let text = self.chat_input.trim().to_string();
-        if text.is_empty() && self.attached_file.is_none() {
+        if text.is_empty() && self.attachment.is_none() {
             return;
         }
 
-        // Format pesan pengguna yang tampil di layar
-        let display_msg = if let Some(ref path) = self.attached_file {
-            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        let display_msg = if let Some(ref att) = self.attachment {
+            let fname = att.display_name();
             if text.is_empty() {
-                format!("[📎 {}]", fname)
+                format!("[🖼 {}]", fname)
             } else {
-                format!("[📎 {}]\n{}", fname, text)
+                format!("[🖼 {}]\n{}", fname, text)
             }
         } else {
             text.clone()
@@ -385,10 +470,9 @@ impl ChatApp {
         self.chat_history.push(("Anda".to_string(), display_msg));
         self.is_loading = true;
 
-        let file_to_send = self.attached_file.take();
+        let att_to_send = self.attachment.take();
         self.chat_input.clear();
 
-        // Kirim ke API Gemini di thread terpisah
-        send_to_gemini(self.api_key.clone(), text, file_to_send, self.tx.clone());
+        send_to_gemini(self.api_key.clone(), text, att_to_send, self.tx.clone());
     }
 }
