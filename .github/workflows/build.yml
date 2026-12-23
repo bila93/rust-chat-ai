@@ -1,0 +1,26 @@
+name: Build Aplikasi Rust Sekali Jalan
+
+on:
+  # Fitur ini membuat tombol manual "Run workflow" (tidak otomatis jalan)
+  workflow_dispatch:
+
+jobs:
+  build_windows:
+    name: Build Windows (.exe)
+    runs-on: windows-latest
+
+    steps:
+      - name: Ambil kode dari repositori
+        uses: actions/checkout@v4
+
+      - name: Siapkan compiler Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Compile aplikasi (Release mode)
+        run: cargo build --release
+
+      - name: Simpan hasil file .exe agar bisa diunduh
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aplikasi-Chat-AI-Windows
+          path: target/release/*.exe
